@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from time import monotonic, sleep
+
 from vector_prime.application.switch.helpers.transfer import (
     is_bound_replay,
     is_control_turn,
@@ -24,6 +26,7 @@ from vector_prime.application.handoff.types.conversation import (
 from vector_prime.application.assessment.types.cache import (
     ResultCache,
 )
+from vector_prime.application.switch.types.state import ProcessSnapshot
 from vector_prime.application.switch.types.storage import TransferStateStore
 from vector_prime.application.switch.admission.types.input import ToolAdmissionInput
 from vector_prime.application.switch.admission.guards.continuation import (
@@ -40,6 +43,32 @@ from vector_prime.application.switch.admission.recovery import (
 )
 
 
+_LOCK_WAIT_SECONDS = 0.05
+_LOCK_RETRY_SECONDS = 0.005
+
+
+def _read_admission_state(
+    event: ToolAdmissionInput, store: TransferStateStore
+) -> ProcessSnapshot | None:
+    deadline = monotonic() + _LOCK_WAIT_SECONDS
+    while True:
+        try:
+            with store.transaction(
+                event.thread_id,
+                nonblocking=True,
+                operation="pre_tool_use",
+                turn_id=event.turn_id,
+            ) as slot:
+                return slot.load()
+        except BlockingIOError:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise
+            sleep(min(_LOCK_RETRY_SECONDS, remaining))
+            if monotonic() >= deadline:
+                raise
+
+
 def guard_tool(
     event: ToolAdmissionInput,
     *,
@@ -54,10 +83,7 @@ def guard_tool(
 ) -> ToolAdmission:
     thread_id = event.thread_id
     try:
-        with store.transaction(
-            thread_id, nonblocking=True, operation="pre_tool_use", turn_id=event.turn_id
-        ) as slot:
-            state = slot.load()
+        state = _read_admission_state(event, store)
     except BlockingIOError:
         state = store.snapshot(thread_id)
         details: dict[str, JsonValue] = {
@@ -119,7 +145,7 @@ def guard_tool(
             details | {"reason_code": "state_lock_busy"},
         )
         return DeniedTool(
-            "Model Fit: handoff state is busy; the technical turn cannot admit a new tool."
+            "Model Fit: could not check tool admission because the state lock is busy."
         )
     pending = state.get("pending_assessment") if state is not None else None
     if state is not None and pending is not None:

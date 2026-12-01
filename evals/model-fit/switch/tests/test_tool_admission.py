@@ -3,6 +3,9 @@
 import io
 import json
 import os
+import select
+import subprocess
+import sys
 import time
 
 from contextlib import redirect_stdout
@@ -10,6 +13,8 @@ from unittest.mock import patch
 
 from fixtures.autoswitch.assessment import evaluate_request
 from fixtures.autoswitch.lock import held_lock
+from fixtures.process import native_process
+from vector_prime.application.switch.admission import handler as admission
 import vector_prime.entrypoints.hooks.instructions as HOOKS_INSTRUCTIONS
 import vector_prime.entrypoints.hooks.native_contract as DESKTOP_CONFIGURATION
 from vector_prime.entrypoints.hooks import operations
@@ -18,6 +23,18 @@ import vector_prime.entrypoints.hooks.events.dispatch as EVENTS
 
 
 from fixtures.autoswitch.desktop import DesktopHandoffCase
+
+
+HOLD_AND_REPLACE_STATE = """
+import json
+import sys
+from vector_prime.infrastructure.adapters.filesystem.state import locked_state, write_state
+
+with locked_state(sys.argv[1]) as path:
+    print("locked", flush=True)
+    sys.stdin.readline()
+    write_state(path, json.loads(sys.argv[2]))
+"""
 
 
 class ToolAdmissionTests(DesktopHandoffCase):
@@ -214,7 +231,76 @@ class ToolAdmissionTests(DesktopHandoffCase):
             "deny",
         )
 
-    def test_tool_guard_denies_immediately_during_state_lock_contention(self):
+    def test_tool_guard_reads_latest_state_after_process_releases_lock(self):
+        path = self.stage()
+        passed = {"phase": "passed", "source_turn_id": "previous-turn"}
+        pending = {
+            "phase": "submitted",
+            "source_turn_id": self.turn_id,
+            "assessment_generation": "new-generation",
+            "pending_assessment": {
+                "status": "running",
+                "turn_id": self.turn_id,
+                "thread_id": self.thread_id,
+                "generation": "new-generation",
+            },
+        }
+        audit = self.home / ".tmp/model-fit-hook-audit/test-thread.jsonl"
+        queue = HOOKS_INSTRUCTIONS.queue_command(self.thread_id, self.turn_id)
+        for replacement, command, reason in (
+            (passed, "pwd", None),
+            (passed, queue, "transfer_not_prepared_for_turn"),
+            (pending, "pwd", "assessment_pending"),
+        ):
+            with self.subTest(reason=reason):
+                HANDOFF_STATE.write_state(path, passed)
+                event = {
+                    "session_id": self.thread_id,
+                    "turn_id": self.turn_id,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": command},
+                }
+                with native_process(
+                    [
+                        sys.executable,
+                        "-c",
+                        HOLD_AND_REPLACE_STATE,
+                        self.thread_id,
+                        json.dumps(replacement),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as holder:
+                    self.assertTrue(select.select([holder.stdout], [], [], 3)[0])
+                    self.assertEqual(holder.stdout.readline().strip(), "locked")
+
+                    def release_holder(_delay):
+                        _, stderr = holder.communicate(input="\n", timeout=3)
+                        self.assertEqual(holder.returncode, 0, stderr)
+
+                    with (
+                        patch.object(admission, "monotonic", return_value=0),
+                        patch.object(admission, "sleep", side_effect=release_holder),
+                    ):
+                        result = operations.guard_tool(event)
+
+                if reason is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(
+                        result["hookSpecificOutput"]["permissionDecision"], "deny"
+                    )
+                    self.assertEqual(
+                        json.loads(audit.read_text().splitlines()[-1])["details"][
+                            "reason_code"
+                        ],
+                        reason,
+                    )
+                self.assertEqual(HANDOFF_STATE.read_state(path), replacement)
+
+    def test_tool_guard_denies_when_state_lock_stays_busy(self):
         self.stage()
         event = {
             "session_id": self.thread_id,
@@ -229,8 +315,9 @@ class ToolAdmissionTests(DesktopHandoffCase):
             result = operations.guard_tool(event)
             elapsed = time.monotonic() - started
         self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
-        self.assertIn(
-            "busy", result["hookSpecificOutput"]["permissionDecisionReason"].casefold()
+        self.assertEqual(
+            result["hookSpecificOutput"]["permissionDecisionReason"],
+            "Model Fit: could not check tool admission because the state lock is busy.",
         )
         self.assertLess(elapsed, 1)
         audit = (
