@@ -3,7 +3,6 @@
 from pathlib import Path
 
 from vector_prime.application.assessment.types.evaluator import AssessmentEvaluator
-from vector_prime.application.assessment.types.request import ProfileAssessmentInput
 from vector_prime.application.submission.types.json import JsonValue
 from vector_prime.infrastructure.adapters.codex.transport.assessment.session import (
     AppServer,
@@ -14,7 +13,6 @@ from vector_prime.infrastructure.adapters.codex.transport.assessment.types.runti
 
 
 def native_evaluator(
-    request: ProfileAssessmentInput,
     codex_path: str,
     runtime_factory: AssessmentRuntimeFactory | None,
     skill_directory: Path | None,
@@ -28,9 +26,10 @@ def native_evaluator(
         prompt: str,
         model: str,
         effort: str,
-        timeout: int,
+        timeout: float,
         diagnostics: dict[str, JsonValue] | None,
         *,
+        output_schema: dict[str, JsonValue],
         native_input: list[dict[str, JsonValue]] | None = None,
     ) -> object:
         return execute_assessment(
@@ -44,7 +43,7 @@ def native_evaluator(
             runtime_factory or AppServer,
             skill_directory,
             native_input=native_input,
-            active_profile=request["active_profile"],
+            output_schema=output_schema,
         )
 
     return evaluate

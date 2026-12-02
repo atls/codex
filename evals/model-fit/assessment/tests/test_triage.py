@@ -85,8 +85,20 @@ class TriageContractTest(unittest.TestCase):
     def test_assessment_sends_original_native_items_to_codex_turn(self):
         from unittest.mock import MagicMock
 
-        active, output = self.saved_output("writer-delegation-only")
-        output["work_relation"] = "execution"
+        active, _ = self.saved_output("writer-delegation-only")
+        output = {
+            "work_relation": "execution",
+            "state_dependency": None,
+            "target": {
+                "model": active["model"],
+                "effort": active["effort"],
+                "official_source_url": "https://developers.openai.com/api/docs/guides/model-selection",
+                "official_guidance": "Choose a profile for the required work.",
+                "task_inference": "Compare the supplied attachments.",
+                "model_reason": "The profile can interpret the required images.",
+                "effort_reason": "The comparison has a bounded scope.",
+            },
+        }
         native = [
             {"type": "text", "text": "Compare attachments", "text_elements": []},
             {"type": "localImage", "path": "/fixture/complex-a.png"},
