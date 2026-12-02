@@ -7,10 +7,8 @@ from vector_prime.application.submission.decoding import (
     native_text,
 )
 from pathlib import Path
+from time import monotonic
 from vector_prime.application.submission.types.json import JsonValue
-from vector_prime.application.assessment.types.profile import ActiveProfile
-from pydantic import TypeAdapter
-from vector_prime.application.assessment.types.decision import Evaluation
 
 from vector_prime.infrastructure.adapters.codex.transport.assessment.response import (
     assessment_response,
@@ -19,28 +17,29 @@ from vector_prime.infrastructure.adapters.codex.transport.assessment.workspace i
     assessment_workspace,
 )
 
-EVALUATION = TypeAdapter(Evaluation)
-
 
 def execute_assessment(
     instructions: str,
     prompt: str,
     evaluator_model: str,
     evaluator_effort: str,
-    timeout: int,
+    timeout: float,
     diagnostics: dict[str, JsonValue] | None,
     codex_path: str,
     runtime_factory: AssessmentRuntimeFactory,
     skill_directory: Path | None,
     *,
+    output_schema: dict[str, JsonValue],
     native_input: list[dict[str, JsonValue]] | None = None,
-    active_profile: ActiveProfile,
 ) -> dict[str, JsonValue]:
-    schema = checked_object(EVALUATION.json_schema())
-    properties = checked_object(schema["properties"])
-    if active_profile["speed"] is None:
-        for field in ("active_speed", "recommended_speed"):
-            properties[field] = {"type": "null"}
+    deadline = monotonic() + timeout
+
+    def remaining(limit: float) -> float:
+        available = deadline - monotonic()
+        if available <= 0:
+            raise TimeoutError("Model Fit assessment exhausted its shared deadline")
+        return min(available, limit)
+
     with assessment_workspace() as scratch:
         runtime_options = (
             {"skill_dir": skill_directory} if skill_directory is not None else {}
@@ -48,7 +47,9 @@ def execute_assessment(
         with runtime_factory(scratch, codex_path=codex_path, **runtime_options) as app:
             try:
                 listed = app.call(
-                    "skills/list", {"cwds": [str(scratch)], "forceReload": True}, 15
+                    "skills/list",
+                    {"cwds": [str(scratch)], "forceReload": True},
+                    remaining(15),
                 )
                 available = [
                     skill
@@ -80,13 +81,16 @@ def execute_assessment(
                             "ephemeral": True,
                             "developerInstructions": instructions,
                         },
-                        15,
+                        remaining(15),
                     )["thread"]
                 )
+                thread_id = native_text(thread["id"])
+                if diagnostics is not None:
+                    diagnostics["native_thread_id"] = thread_id
                 response = app.call(
                     "turn/start",
                     {
-                        "threadId": thread["id"],
+                        "threadId": thread_id,
                         "input": [
                             {"type": "text", "text": prompt},
                             *(native_input or []),
@@ -98,15 +102,16 @@ def execute_assessment(
                         ],
                         "effort": evaluator_effort,
                         "sandboxPolicy": {"type": "readOnly"},
-                        "outputSchema": schema,
+                        "outputSchema": output_schema,
                     },
-                    15,
+                    remaining(15),
                 )
-                status = app.wait_turn(
-                    native_text(thread["id"]),
-                    native_text(checked_object(response["turn"])["id"]),
-                    timeout,
-                )
+                turn_id = native_text(checked_object(response["turn"])["id"])
+                if diagnostics is not None:
+                    diagnostics["native_turn_id"] = turn_id
+                status = app.wait_turn(thread_id, turn_id, remaining(timeout))
+                if diagnostics is not None:
+                    diagnostics["native_status"] = status
                 events = app.events
             finally:
                 if diagnostics is not None:

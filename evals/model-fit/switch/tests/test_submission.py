@@ -190,7 +190,6 @@ class SubmittedInputTests(unittest.TestCase):
 
     def test_previous_result_discussion_admits_work_without_preparing_transfer(self):
         from vector_prime.application.assessment.lifecycle import assess
-        from vector_prime.application.assessment.helpers.decision import empty_decision
         from vector_prime.infrastructure.adapters.codex.catalog import NativeCatalog
 
         self.profile = {"model": "gpt-6.1-sol", "effort": "medium", "speed": None}
@@ -208,14 +207,9 @@ class SubmittedInputTests(unittest.TestCase):
             }
         )
         proposal = {
-            **empty_decision(self.profile, "keep", "Fixture proposal"),
-            "decision": "recommend_lighter",
-            "recommended_model": "gpt-6-luna",
-            "recommended_effort": "low",
-            "official_source_url": "https://developers.openai.com/api/docs/guides/model-selection",
-            "official_guidance": "Match the profile to the required work.",
-            "task_inference": "The evaluator proposed a lighter profile.",
             "work_relation": "discussion",
+            "state_dependency": None,
+            "target": None,
         }
 
         def evaluate(request):
@@ -1886,7 +1880,7 @@ class SubmittedInputTests(unittest.TestCase):
         self.assess(
             decision=lambda request: observed.append(request) or {"decision": "keep"}
         )
-        self.assertIn("Retain the selected profile", observed[0]["context"])
+        self.assertIn("Retain that choice for the same work", observed[0]["context"])
         self.assertEqual(
             read_state(state_path("submitted-thread"))["native_profile"], self.profile
         )
@@ -1938,10 +1932,11 @@ class SubmittedInputTests(unittest.TestCase):
                 self.assertEqual(observed[0]["active_profile"], profile)
                 self.assertEqual(observed[0]["input"], self.consumed_content)
                 self.assertIn(
-                    "checking the accepted current message",
+                    "the native chat owner selected the current profile",
                     observed[0]["context"].casefold(),
                 )
-                self.assertIn(str(profile), observed[0]["context"])
+                self.assertNotIn(profile["model"], observed[0]["context"])
+                self.assertNotIn(profile["effort"], observed[0]["context"])
                 state = read_state(state_path("submitted-thread"))
                 self.assertEqual(state["native_profile"], profile)
                 self.assertEqual(state["profile_context_turn_id"], "new-source")
@@ -2021,7 +2016,8 @@ class SubmittedInputTests(unittest.TestCase):
         self.assess(decision=reselect)
         self.assertEqual(observed[0]["task"], "Reassess this profile")
         self.assertIn(
-            "checking the accepted current message", observed[0]["context"].casefold()
+            "the native chat owner selected the current profile",
+            observed[0]["context"].casefold(),
         )
         state = read_state(state_path("submitted-thread"))
         self.assertEqual(
