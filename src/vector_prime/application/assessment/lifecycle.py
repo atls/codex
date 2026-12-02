@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from time import monotonic
+
 from vector_prime.application.assessment.constraints.is_context_within_limit import (
     MAX_CONTEXT_CHARS,
+)
+from vector_prime.application.assessment.constraints.is_official_source import (
+    is_official_source,
+)
+from vector_prime.application.assessment.constraints.is_task_inference_distinct import (
+    is_task_inference_distinct,
 )
 
 
@@ -31,20 +40,36 @@ from dataclasses import replace
 from vector_prime.application.submission.types.input import SubmissionInput
 
 
-import hashlib
 from vector_prime.application.submission.types.json import JsonValue
+from vector_prime.application.submission.decoding import checked_object
 
+from vector_prime.application.assessment.types.allocation import QualityAllocation
 from vector_prime.application.assessment.types.catalog import ProfileCatalog
 from vector_prime.application.assessment.types.profile import ActiveProfile
 from vector_prime.application.assessment.types.decision import AssessmentDecision
 from vector_prime.application.assessment.types.evaluator import AssessmentEvaluator
 from vector_prime.application.assessment.types.request import ProfileAssessmentInput
 from vector_prime.application.assessment.types.sources import AssessmentSources
-from vector_prime.application.assessment.prompt import assessment_prompt
+from vector_prime.application.assessment.prompt import (
+    allocation_prompt,
+    assessment_prompt,
+    direction_prompt,
+)
 from vector_prime.application.assessment.types.work_relation import WorkRelation
 from vector_prime.application.assessment.guards.catalog import require_profiles
-from vector_prime.application.assessment.helpers.diagnostics import record_user_choice
-from vector_prime.application.assessment.decoding import decode_evaluation
+from vector_prime.application.assessment.helpers.diagnostics import (
+    record_stage,
+    record_user_choice,
+    record_work_relation,
+)
+from vector_prime.application.assessment.decoding import (
+    ALLOCATION_ADAPTER,
+    DIRECTION_ADAPTER,
+    decode_allocation,
+    decode_direction,
+    decode_evaluation,
+    state_aware_schema,
+)
 from vector_prime.application.assessment.helpers.decision import empty_decision
 from vector_prime.application.assessment.decision import validate
 from vector_prime.application.assessment.request import validated_request
@@ -79,36 +104,141 @@ def assess(
         {"model": evaluator_model, "effort": evaluator_effort, "speed": None},
         models,
     )
-    instructions, prompt = assessment_prompt(task, active, context, source_text)
+    deadline = monotonic() + timeout
     if diagnostics is not None:
-        diagnostics["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
-    if "input" in request:
-        output = evaluator(
-            instructions,
-            prompt,
-            evaluator_model,
-            evaluator_effort,
-            timeout,
-            diagnostics,
-            native_input=request["input"],
+        diagnostics["source_bundle_sha256"] = prompt_digest(source_text)
+
+    def evaluate(
+        stage: str,
+        packet: tuple[str, str],
+        schema: dict[str, JsonValue],
+        native_input: list[dict[str, JsonValue]] | None = None,
+    ) -> object:
+        started = monotonic()
+        remaining = deadline - started
+        observed: dict[str, JsonValue] = {}
+        outcome = "failed"
+        try:
+            if remaining <= 0:
+                raise TimeoutError("Model Fit assessment exhausted its shared deadline")
+            output = evaluator(
+                *packet,
+                evaluator_model,
+                evaluator_effort,
+                remaining,
+                observed if diagnostics is not None else None,
+                output_schema=schema,
+                native_input=native_input,
+            )
+            outcome = "returned"
+            return output
+        finally:
+            if diagnostics is not None:
+                record_stage(
+                    diagnostics,
+                    stage,
+                    packet[1],
+                    observed,
+                    round((monotonic() - started) * 1000),
+                    outcome,
+                )
+
+    native_input = request.get("input")
+    allocation = decode_allocation(
+        evaluate(
+            "allocation",
+            allocation_prompt(task, context, source_text),
+            checked_object(ALLOCATION_ADAPTER.json_schema()),
+            native_input,
         )
-    else:
-        output = evaluator(
-            instructions,
-            prompt,
-            evaluator_model,
-            evaluator_effort,
-            timeout,
-            diagnostics,
+    )
+    relation = allocation["work_relation"]
+    record_work_relation(diagnostics, relation)
+    if retained := retain_for_relation(relation, active):
+        return retained
+    if (
+        relation is WorkRelation.EXPLICIT_RESELECTION
+        or allocation["state_dependency"] is not None
+    ):
+        stateful_relation, proposal = decode_evaluation(
+            evaluate(
+                "state_aware",
+                assessment_prompt(task, active, context, source_text),
+                state_aware_schema(active),
+                native_input,
+            )
         )
-    relation, proposal = decode_evaluation(output)
+        record_work_relation(diagnostics, stateful_relation)
+        return complete(proposal, stateful_relation, active, models)
+
+    target = allocation["target"]
+    if target is None:
+        return empty_decision(
+            active, "unknown", "The evaluator could not establish a suitable profile."
+        )
+    require_quality_allocation(target, models)
     if diagnostics is not None:
-        diagnostics["work_relation"] = relation.value
-        diagnostics["decision_origin"] = {
-            WorkRelation.DISCUSSION: "discussion_rule",
-            WorkRelation.UNCERTAIN: "uncertain_relation",
-        }.get(relation, "evaluator")
-    return complete(proposal, relation, active, models)
+        diagnostics["allocation_sha256"] = prompt_digest(
+            json.dumps(target, ensure_ascii=False, sort_keys=True)
+        )
+    allocated_profile: ActiveProfile = {
+        "model": target["model"],
+        "effort": target["effort"],
+        "speed": active["speed"],
+    }
+    reason = target["model_reason"] + " " + target["effort_reason"]
+    if allocated_profile == active:
+        return empty_decision(active, "keep", reason)
+    if not models.supported(allocated_profile):
+        return empty_decision(
+            active,
+            "unknown",
+            "The allocated quality profile does not support the current speed.",
+        )
+    comparison = decode_direction(
+        evaluate(
+            "direction",
+            direction_prompt(active, target, source_text),
+            checked_object(DIRECTION_ADAPTER.json_schema()),
+        )
+    )
+    if comparison["decision"] == "unknown":
+        return empty_decision(active, "unknown", comparison["reason"])
+    decision: AssessmentDecision = {
+        **empty_decision(
+            active, comparison["decision"], reason + " " + comparison["reason"]
+        ),
+        "recommended_model": target["model"],
+        "recommended_effort": target["effort"],
+        "official_source_url": target["official_source_url"],
+        "official_guidance": target["official_guidance"],
+        "task_inference": target["task_inference"],
+    }
+    return validate(decision, active, models)
+
+
+def require_quality_allocation(
+    target: QualityAllocation, models: ProfileCatalog
+) -> None:
+    if not is_official_source(target["official_source_url"]):
+        raise ValueError("Allocation lacks a supported official source")
+    if not is_task_inference_distinct(
+        target["task_inference"], target["official_guidance"]
+    ) or not all(
+        target[field].strip()
+        for field in (
+            "model",
+            "effort",
+            "official_guidance",
+            "model_reason",
+            "effort_reason",
+        )
+    ):
+        raise ValueError("Allocation lacks work evidence or separate quality reasons")
+    if not models.supported(
+        {"model": target["model"], "effort": target["effort"], "speed": None}
+    ):
+        raise ValueError("Allocation target is not in the supplied catalog")
 
 
 def register(event: SubmissionInput, prompt_hash: str) -> PendingAssessment:
@@ -161,6 +291,12 @@ def complete(
     models: ProfileCatalog,
 ) -> AssessmentDecision:
     decision = validate(proposed, active, models)
+    return retain_for_relation(relation, active) or decision
+
+
+def retain_for_relation(
+    relation: WorkRelation, active: ActiveProfile
+) -> AssessmentDecision | None:
     if relation is WorkRelation.DISCUSSION:
         return empty_decision(
             active,
@@ -173,7 +309,7 @@ def complete(
             "unknown",
             "The relation to the previous work is uncertain; the active profile is retained without a new suitability finding.",
         )
-    return decision
+    return None
 
 
 def recover(error: Exception) -> UnknownAssessment | None:

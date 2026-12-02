@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 import vector_prime.entrypoints.cli.assess as cli
 import vector_prime.infrastructure.adapters.runtime.assessment as client
 from vector_prime.application.assessment.decision import validate
+from vector_prime.application.assessment.decoding import state_aware_schema
 from vector_prime.infrastructure.adapters.codex.transport.assessment import execution
 
 
@@ -50,11 +51,13 @@ class SpeedBoundaryTests(unittest.TestCase):
                         "codex",
                         lambda *a, _app=app, **kw: _app,
                         None,
-                        active_profile={
-                            "model": "gpt-6.1-sol",
-                            "effort": "medium",
-                            "speed": speed,
-                        },
+                        output_schema=state_aware_schema(
+                            {
+                                "model": "gpt-6.1-sol",
+                                "effort": "medium",
+                                "speed": speed,
+                            }
+                        ),
                     )
                 schema = app.call.call_args_list[-1].args[1]["outputSchema"]
                 for field in ("recommended_speed", "active_speed"):

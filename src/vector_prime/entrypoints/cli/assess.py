@@ -62,9 +62,7 @@ def assess(
         sources,
         diagnostics,
         source_reader=assessment_sources,
-        evaluator=native_evaluator(
-            request, codex_path, runtime_factory, skill_directory
-        ),
+        evaluator=native_evaluator(codex_path, runtime_factory, skill_directory),
     )
 
 

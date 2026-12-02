@@ -109,17 +109,25 @@ def restore_context(
     updated: ProfileAssessmentInput = {**request}
     if isinstance(augmentation.choice, NativeProfileObservation):
         label = "Retained native chat owner's profile choice for the current work:\n"
-        if augmentation.choice.current_turn:
+        profile = augmentation.choice.profile
+        active = request["active_profile"]
+        if (profile["model"], profile["effort"]) != (active["model"], active["effort"]):
+            label = "Earlier native profile choice:\n"
             clarification = (
-                "When checking the accepted current message, the native profile differs from the previous handoff profile: it is now "
-                + str(augmentation.choice.profile)
-                + ". Account for this fresh choice on the current request. Retain it unless the current user message explicitly requests profile reselection or a profile change. This records a choice, not evidence of suitability or a minimum model."
+                "The earlier native profile choice differs from the current profile. "
+                "Treat it as history rather than a choice of the current profile."
+            )
+        elif augmentation.choice.current_turn:
+            clarification = (
+                "The native chat owner selected the current profile after the preceding "
+                "assessment. Retain that choice unless the current user message explicitly "
+                "requests a change or reselection. Treat the choice as a user preference."
             )
         else:
             clarification = (
-                "After the previous request was queued, the native chat owner changed the profile to "
-                + str(augmentation.choice.profile)
-                + ". Retain the selected profile for the same work until the user separately authorizes a change. This records a choice, not an assessment of suitability or a minimum model."
+                "The native chat owner selected the current profile after the previous "
+                "request was queued. Retain that choice for the same work until the user "
+                "separately authorizes a change. Treat the choice as a user preference."
             )
     elif isinstance(augmentation.choice, PriorClarification):
         label = "Previous user clarification that cancelled the handoff; account for it on the same work:\n"

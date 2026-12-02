@@ -15,7 +15,7 @@ from vector_prime.application.assessment.helpers.decision import empty_decision
 def provider_evidence(diagnostics, request, prompt, error=None):
     events = diagnostics.get("events")
     usage = diagnostics.get("usage")
-    if not isinstance(usage, dict) and isinstance(events, list):
+    if "usage" not in diagnostics and isinstance(events, list):
         usage = next(
             (
                 (event.get("params") or {}).get("tokenUsage")

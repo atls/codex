@@ -129,7 +129,7 @@ class AppServerConnection:
                 raise RuntimeError(f"Unexpected app-server request: {event['method']}")
             self.events.append(event)
 
-    def wait_turn(self, thread_id: str, turn_id: str, timeout: int) -> str:
+    def wait_turn(self, thread_id: str, turn_id: str, timeout: float) -> str:
         deadline = time.monotonic() + timeout
         offset = 0
         while True:

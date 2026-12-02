@@ -94,7 +94,9 @@ uv run --project <installed-plugin-root> vp < request.json
 
 Supply the active profile from authoritative session state or an explicit user selection. Optional `context` carries relevant preceding work. Optional `input` carries original native Codex input items, including attachments; do not substitute attachment descriptions for the original input.
 
-The evaluator is a separate local Codex process. The implementation temporarily copies local Codex authentication into an isolated home, never includes it in prompts or archives, and removes that temporary home on normal cleanup. It fetches official guidance and the local model catalog and consumes the signed-in account's model allowance.
+For execution requests, the evaluator chooses a model and reasoning effort for the work before receiving the active profile. If the choice differs, a separate comparison determines the recommendation's direction. Explicit relative changes and requests that depend on the current speed use the active profile. Confirmed user choices and discussion retain their existing handling.
+
+Evaluation runs in isolated local Codex processes. The implementation temporarily copies local Codex authentication into an isolated home, never includes it in prompts or archives, and removes that temporary home on normal cleanup. The stages share one time budget, reuse the official guidance and local model catalog, and consume the signed-in account's model allowance.
 
 Exit codes: 0 for a validated decision, 1 for unavailable assessment (`unknown`), 2 for malformed input. The CLI does not change the active profile, create a handoff, install hooks, or require pending hook state.
 

@@ -9,8 +9,9 @@ class AssessmentEvaluator(Protocol):
         prompt: str,
         model: str,
         effort: str,
-        timeout: int,
+        timeout: float,
         diagnostics: dict[str, JsonValue] | None,
         *,
+        output_schema: dict[str, JsonValue],
         native_input: list[dict[str, JsonValue]] | None = None,
     ) -> object: ...
