@@ -7,6 +7,8 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 
 import pytest
 from pathlib import Path
@@ -14,6 +16,8 @@ from unittest.mock import MagicMock, patch
 from fixtures.autoswitch.assessment import evaluate_request
 
 import vector_prime.entrypoints.hooks.operations as api
+from vector_prime.entrypoints.hooks import cli as hooks_cli
+from vector_prime.entrypoints.hooks.handlers import assessment as assessment_cli
 from vector_prime.application.switch.exceptions.unavailable import SubmissionUnavailable
 from vector_prime.entrypoints.hooks.instructions import (
     CONTROL_PROMPT,
@@ -132,6 +136,32 @@ class SubmittedInputTests(unittest.TestCase):
             assessor=decision or (lambda request: {"decision": "keep"}),
             native_factory=lambda cwd: self.reader,
         )
+
+    def technical_assessment_result(self, event):
+        stdout = StringIO()
+        with (
+            patch.object(hooks_cli, "automatic_allowed", return_value=True),
+            patch.object(assessment_cli, "automatic_allowed", return_value=True),
+            patch.object(api, "triage") as judge,
+            patch.object(api, "session_input") as context,
+            patch.object(api, "AppServerReader") as native,
+            redirect_stdout(stdout),
+        ):
+            self.assertIsNone(
+                api.guard_tool(
+                    {
+                        **event,
+                        "tool_name": "Bash",
+                        "tool_input": {"command": assessment_command()},
+                    }
+                )
+            )
+            code = hooks_cli.main(["assess"])
+        self.assertEqual(code, 0, stdout.getvalue())
+        judge.assert_not_called()
+        context.assert_not_called()
+        native.assert_not_called()
+        return json.loads(stdout.getvalue())
 
     def test_provenance_is_bound_to_the_registered_assessment_generation(self):
         from vector_prime.infrastructure.adapters.runtime.assessment import triage
@@ -611,8 +641,19 @@ class SubmittedInputTests(unittest.TestCase):
                     self.assertIsNone(ordinary)
                     self.assertTrue(admitted)
                     before = path.read_bytes()
+                    self.steering = [
+                        {
+                            "type": "text",
+                            "text": "Additional input",
+                            "text_elements": [],
+                        },
+                    ]
                     self.assertIsNone(
                         api.submit_prompt({**self.event, "prompt": "Additional input"})
+                    )
+                    self.assertEqual(
+                        self.technical_assessment_result(self.event),
+                        HookPresentation.unknown(),
                     )
                     self.assertEqual(path.read_bytes(), before)
                 else:
@@ -1448,7 +1489,7 @@ class SubmittedInputTests(unittest.TestCase):
             "model": "gpt-6.1-sol",
         }
         api.submit_prompt(replay)
-        self.assess(decision=lambda _: self.fail("Replay was reassessed"))
+        first = self.assess(decision=lambda _: self.fail("Replay was reassessed"))
         path = state_path("submitted-thread")
         before = path.read_bytes()
         self.steering_turn_id = replay["turn_id"]
@@ -1465,6 +1506,7 @@ class SubmittedInputTests(unittest.TestCase):
             api.submit_prompt({**replay, "prompt": self.steering[0]["text"]})
         )
         self.reader.__enter__.return_value.call.assert_not_called()
+        self.assertEqual(self.technical_assessment_result(replay), first)
         with locked_state("submitted-thread"):
             self.assertIsNone(
                 api.guard_tool(
@@ -2156,7 +2198,7 @@ class SubmittedInputTests(unittest.TestCase):
                 self.steering = []
                 assessor = MagicMock(return_value={"decision": first_decision})
                 api.submit_prompt(self.event)
-                self.assess(decision=assessor)
+                first = self.assess(decision=assessor)
                 path = state_path("submitted-thread")
                 before = path.read_bytes()
                 self.steering = [
@@ -2171,6 +2213,13 @@ class SubmittedInputTests(unittest.TestCase):
                     )
                 )
                 self.reader.__enter__.return_value.call.assert_not_called()
+                technical_result = self.technical_assessment_result(self.event)
+                if first_decision == "keep":
+                    self.assertEqual(technical_result, first)
+                else:
+                    self.assertIn(
+                        "suitability is unknown", technical_result["systemMessage"]
+                    )
                 self.assertIsNone(
                     api.guard_tool(
                         {
