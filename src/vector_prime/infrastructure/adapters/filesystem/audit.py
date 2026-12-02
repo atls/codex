@@ -8,6 +8,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from vector_prime.application.assessment.helpers.failure import failure_fields
 from vector_prime.application.submission.types.json import JsonValue
 
 from vector_prime.infrastructure.adapters.filesystem.constraints.is_safe_key import (
@@ -26,6 +27,13 @@ AUDIT_DETAIL_TYPES = {
     "failure_file": str,
     "failure_function": str,
     "failure_line": int,
+    "failure_stage": str,
+    "failure_reason": str,
+    "failure_type": str,
+    "child_exit_code": int,
+    "rpc_method": str,
+    "rpc_code": int,
+    "native_turn_status": str,
     "triage_decision": str,
     "decision_origin": str,
     "work_relation": str,
@@ -97,7 +105,11 @@ def record_audit(
     error: BaseException | None = None,
 ) -> bool:
     if error is not None:
-        details = {**(details or {}), **failure_location(error)}
+        details = {
+            **(details or {}),
+            **failure_location(error),
+            **failure_fields(error),
+        }
     try:
         append_audit(session_id, turn_id, outcome, details)
     except (OSError, ValueError) as error:

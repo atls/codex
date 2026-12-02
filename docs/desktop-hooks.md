@@ -6,7 +6,7 @@ Install Vector Prime from this repository's Git marketplace with `codex plugin a
 
 This package also exposes the standalone assessment command documented in the repository README. Both paths use the same assessor. The automatic path additionally owns submission state and native queue/replay checks, preserves an explicit user profile and passes original native input without rebuilding attachments.
 
-Unknown assessment preserves the current profile and does not prove its suitability. Final-answer checking is a bounded text relevance check and cannot undo earlier side effects. Ephemeral thread input may be unavailable through the supported native API.
+Unknown assessment preserves the current profile and does not prove its suitability. For an assessment failure, the hook audit records the source turn and assessment generation together with the available stage, reason, exception type and subprocess exit code. Native RPC method and code or a terminal evaluator status appear when the assessor observed them. The diagnostic fields use a fixed schema and omit prompts, exception messages and raw subprocess stderr. Final-answer checking is a bounded text relevance check and cannot undo earlier side effects. Ephemeral thread input may be unavailable through the supported native API.
 
 Public Directory review does not include this hook-bearing distribution. Installation and updates are explicit user operations; the CLI-only distribution does not install this one.
 

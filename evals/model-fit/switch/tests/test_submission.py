@@ -156,6 +156,62 @@ class SubmittedInputTests(unittest.TestCase):
         self.assertEqual(row["details"]["decision_origin"], "discussion_rule")
         self.assertEqual(row["details"]["work_relation"], "discussion")
 
+    def test_failure_diagnostics_are_bound_to_the_source_turn_and_generation(self):
+        from vector_prime.infrastructure.adapters.runtime.assessment import (
+            FAILURE_DIAGNOSTIC_PREFIX,
+            triage,
+        )
+
+        api.submit_prompt(self.event)
+        saved = read_state(state_path("submitted-thread"))
+        generation = str(saved["pending_assessment"]["generation"])
+        diagnostic = {
+            "failure_stage": "turn_start",
+            "failure_reason": "native_rpc_error",
+            "failure_type": "AppServerRPCError",
+            "rpc_method": "turn/start",
+            "rpc_code": -32603,
+        }
+        stderr = (
+            "model-fit triage error: AppServerRPCError\n"
+            + FAILURE_DIAGNOSTIC_PREFIX
+            + json.dumps(diagnostic)
+            + "\nprivate-stderr-canary\n"
+        )
+        with patch(
+            "vector_prime.infrastructure.adapters.runtime.assessment.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, "", stderr),
+        ) as run:
+            output = self.assess(decision=triage)
+        self.assertEqual(
+            json.loads(run.call_args.kwargs["input"])["active_profile"], self.profile
+        )
+        self.assertIn("continue the original task", output["systemMessage"].casefold())
+        self.assertIsNone(
+            api.guard_tool(
+                {**self.event, "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+            )
+        )
+        saved = read_state(state_path("submitted-thread"))
+        self.assertEqual(saved["phase"], "passed")
+        self.assertNotIn("assessed_profile", saved)
+        path = self.home / ".tmp/model-fit-hook-audit/submitted-thread.jsonl"
+        audit = path.read_text()
+        self.assertNotIn("private-stderr-canary", audit + json.dumps(output))
+        self.assertNotIn(self.event["prompt"], audit)
+        rows = [json.loads(line) for line in audit.splitlines()]
+        row = next(
+            item
+            for item in rows
+            if item["outcome"] == "auto_assessment_error:RuntimeError"
+        )
+        self.assertEqual(row["executor_thread_id"], self.event["session_id"])
+        self.assertEqual(row["turn_id"], self.event["turn_id"])
+        self.assertEqual(row["details"]["assessment_generation"], generation)
+        self.assertEqual(row["details"]["reason_code"], "assessment_failed_continue")
+        self.assertEqual(row["details"]["child_exit_code"], 1)
+        self.assertEqual({key: row["details"][key] for key in diagnostic}, diagnostic)
+
     def test_previous_result_discussion_admits_work_without_preparing_transfer(self):
         from vector_prime.application.assessment.lifecycle import assess
         from vector_prime.application.assessment.helpers.decision import empty_decision

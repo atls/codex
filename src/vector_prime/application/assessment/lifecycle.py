@@ -8,7 +8,10 @@ from vector_prime.application.assessment.constraints.is_context_within_limit imp
 
 
 from vector_prime.application.assessment.types.result import UnknownAssessment
-from vector_prime.application.assessment.helpers.failure import evaluator_failure_name
+from vector_prime.application.assessment.helpers.failure import (
+    evaluator_failure_name,
+    set_failure_stage,
+)
 from vector_prime.application.assessment.types.cache import ResultCache
 from vector_prime.application.assessment.types.recommendation import (
     RecommendationRecord,
@@ -71,6 +74,7 @@ def assess(
             "keep",
             "The user already selected the active profile for the same work",
         )
+    set_failure_stage(diagnostics, "sources")
     source_text, models = (
         source_bundle if source_bundle is not None else source_reader()
     )
@@ -79,6 +83,7 @@ def assess(
         {"model": evaluator_model, "effort": evaluator_effort, "speed": None},
         models,
     )
+    set_failure_stage(diagnostics, "prepare")
     instructions, prompt = assessment_prompt(task, active, context, source_text)
     if diagnostics is not None:
         diagnostics["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
@@ -101,6 +106,7 @@ def assess(
             timeout,
             diagnostics,
         )
+    set_failure_stage(diagnostics, "decision_validation")
     relation, proposal = decode_evaluation(output)
     if diagnostics is not None:
         diagnostics["work_relation"] = relation.value
