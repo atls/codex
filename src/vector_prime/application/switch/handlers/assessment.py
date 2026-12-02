@@ -3,6 +3,9 @@ from __future__ import annotations
 from vector_prime.application.handoff.types.state import QueuedTransfer
 from vector_prime.application.switch.helpers.transfer import transfer_instruction
 from vector_prime.application.switch.admission.recovery import admit_assessment_recovery
+from vector_prime.application.switch.admission.guards.continuation import (
+    failed_assessment_allows_ordinary_work,
+)
 
 from vector_prime.application.assessment.exceptions.context_unavailable import (
     ContextUnavailable,
@@ -99,6 +102,8 @@ def assess(
                 return TurnNotice(
                     "Model Fit: assessment is already running; wait for the first invocation's result."
                 )
+            if failed_assessment_allows_ordinary_work(state, pending.turn_id):
+                return UnknownAssessment()
             pending = switch_lifecycle.start_assessment(slot)
         event = decode(pending, "")
         if event.thread_id != thread_id:

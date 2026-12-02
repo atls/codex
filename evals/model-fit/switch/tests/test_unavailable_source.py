@@ -155,9 +155,10 @@ class UnavailableSourceTests(unittest.TestCase):
             RuntimeError("auth"),
             ValueError("malformed"),
         ]
-        for error in cases:
+        for index, error in enumerate(cases):
             with self.subTest(error=str(error)):
-                output = self.invoke(error)
+                event = dict(self.event, turn_id=f"failure-turn-{index}")
+                output = self.invoke(error, event)
                 self.assertIn(
                     "continue the original task", output["systemMessage"].casefold()
                 )
@@ -452,21 +453,24 @@ class UnavailableSourceTests(unittest.TestCase):
     def test_unreadable_or_damaged_manual_evidence_is_not_absence(self):
         evidence = RECOMMENDATION_STORE.pending_path("thread")
         evidence.parent.mkdir(parents=True)
-        for value in [
+        values = [
             "invalid",
             '{"prompt_hash":"x","active_profile":{},"result":{"decision":"recommend_stronger"}}',
-        ]:
+        ]
+        for index, value in enumerate(values):
             evidence.write_text(value)
+            event = dict(self.event, turn_id=f"damaged-evidence-turn-{index}")
             self.assertIn(
                 "continue the original task",
-                self.invoke(self.error())["systemMessage"].casefold(),
+                self.invoke(self.error(), event)["systemMessage"].casefold(),
             )
             self.assertEqual(evidence.read_text(), value)
         evidence.unlink()
         evidence.symlink_to(evidence.parent / "missing")
+        event = dict(self.event, turn_id="missing-evidence-turn")
         self.assertIn(
             "continue the original task",
-            self.invoke(self.error())["systemMessage"].casefold(),
+            self.invoke(self.error(), event)["systemMessage"].casefold(),
         )
         self.assertTrue(evidence.is_symlink())
 

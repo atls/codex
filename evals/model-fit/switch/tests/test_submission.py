@@ -7,6 +7,8 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 
 import pytest
 from pathlib import Path
@@ -14,6 +16,8 @@ from unittest.mock import MagicMock, patch
 from fixtures.autoswitch.assessment import evaluate_request
 
 import vector_prime.entrypoints.hooks.operations as api
+from vector_prime.entrypoints.hooks import cli as hooks_cli
+from vector_prime.entrypoints.hooks.handlers import assessment as assessment_cli
 from vector_prime.application.switch.exceptions.unavailable import SubmissionUnavailable
 from vector_prime.entrypoints.hooks.instructions import (
     CONTROL_PROMPT,
@@ -68,6 +72,7 @@ class SubmittedInputTests(unittest.TestCase):
         self.consumed_content = self.content
         self.pending_queue = []
         self.steering = []
+        self.steering_turn_id = "source-turn"
 
     def rpc(self, method, params, timeout):
         if method == "thread/queue/list":
@@ -91,12 +96,13 @@ class SubmittedInputTests(unittest.TestCase):
                     }
                 }
             ]
-            if params["turnId"] == "source-turn" and self.steering:
+            if params["turnId"] == self.steering_turn_id and self.steering:
                 messages.append(
                     {
                         "item": {
                             "type": "userMessage",
                             "id": "steering-message",
+                            "clientId": "steering-client-message",
                             "content": self.steering,
                         }
                     }
@@ -130,6 +136,32 @@ class SubmittedInputTests(unittest.TestCase):
             assessor=decision or (lambda request: {"decision": "keep"}),
             native_factory=lambda cwd: self.reader,
         )
+
+    def technical_assessment_result(self, event):
+        stdout = StringIO()
+        with (
+            patch.object(hooks_cli, "automatic_allowed", return_value=True),
+            patch.object(assessment_cli, "automatic_allowed", return_value=True),
+            patch.object(api, "triage") as judge,
+            patch.object(api, "session_input") as context,
+            patch.object(api, "AppServerReader") as native,
+            redirect_stdout(stdout),
+        ):
+            self.assertIsNone(
+                api.guard_tool(
+                    {
+                        **event,
+                        "tool_name": "Bash",
+                        "tool_input": {"command": assessment_command()},
+                    }
+                )
+            )
+            code = hooks_cli.main(["assess"])
+        self.assertEqual(code, 0, stdout.getvalue())
+        judge.assert_not_called()
+        context.assert_not_called()
+        native.assert_not_called()
+        return json.loads(stdout.getvalue())
 
     def test_provenance_is_bound_to_the_registered_assessment_generation(self):
         from vector_prime.infrastructure.adapters.runtime.assessment import triage
@@ -602,6 +634,22 @@ class SubmittedInputTests(unittest.TestCase):
                 if phase in {"submitted", "passed", "ready"}:
                     self.assertIsNone(ordinary)
                     self.assertTrue(admitted)
+                    before = path.read_bytes()
+                    self.steering = [
+                        {
+                            "type": "text",
+                            "text": "Additional input",
+                            "text_elements": [],
+                        },
+                    ]
+                    self.assertIsNone(
+                        api.submit_prompt({**self.event, "prompt": "Additional input"})
+                    )
+                    self.assertEqual(
+                        self.technical_assessment_result(self.event),
+                        HookPresentation.unknown(),
+                    )
+                    self.assertEqual(path.read_bytes(), before)
                 else:
                     self.assertFalse(admitted)
                     self.assertEqual(
@@ -992,6 +1040,7 @@ class SubmittedInputTests(unittest.TestCase):
                     "session_id": "parent-thread",
                     "agent_id": "submitted-thread",
                     "agent_type": "default",
+                    "turn_id": f"child-{parent_phase}-turn",
                 }
                 api.submit_prompt(child_event)
                 self.assertEqual(parent_path.read_bytes(), saved_parent)
@@ -999,7 +1048,7 @@ class SubmittedInputTests(unittest.TestCase):
                     read_state(state_path("submitted-thread"))["pending_assessment"][
                         "turn_id"
                     ],
-                    "source-turn",
+                    child_event["turn_id"],
                 )
                 output = self.assess()
                 self.assertIn(
@@ -1372,6 +1421,7 @@ class SubmittedInputTests(unittest.TestCase):
         ]
         complete = self.content + self.steering
         api.submit_prompt(self.event)
+        api.submit_prompt({**self.event, "prompt": "Include the annotated edges"})
         observed = []
 
         def recommend(request):
@@ -1424,6 +1474,45 @@ class SubmittedInputTests(unittest.TestCase):
         self.assertEqual(repeated, first)
         self.assertEqual(state_path("submitted-thread").read_bytes(), before)
         self.assertEqual(len(self.received), 1)
+
+    def test_steering_an_admitted_replay_keeps_the_native_receipt_and_profile(self):
+        self.stage_and_queue()
+        replay = {
+            **self.event,
+            "turn_id": "confirmed-replay",
+            "model": "gpt-6.1-sol",
+        }
+        api.submit_prompt(replay)
+        first = self.assess(decision=lambda _: self.fail("Replay was reassessed"))
+        path = state_path("submitted-thread")
+        before = path.read_bytes()
+        self.steering_turn_id = replay["turn_id"]
+        self.steering = [
+            {
+                "type": "text",
+                "text": "Deliver this to the destination too",
+                "text_elements": [],
+            },
+            {"type": "image", "url": "additional-image", "detail": "original"},
+        ]
+        self.reader.__enter__.return_value.call.reset_mock()
+        self.assertIsNone(
+            api.submit_prompt({**replay, "prompt": self.steering[0]["text"]})
+        )
+        self.reader.__enter__.return_value.call.assert_not_called()
+        self.assertEqual(self.technical_assessment_result(replay), first)
+        with locked_state("submitted-thread"):
+            self.assertIsNone(
+                api.guard_tool(
+                    {**replay, "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+                )
+            )
+        with api.native_conversation(lambda _: self.reader)("/tmp") as native:
+            accepted = native.accepted_input("submitted-thread", replay["turn_id"])
+        self.assertEqual(accepted.content, self.content + self.steering)
+        self.assertEqual(accepted.client_message_id, "source-turn")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.received, [self.content])
 
     def test_repeated_queued_assessment_does_not_claim_execution_before_consumption(
         self,
@@ -1675,7 +1764,7 @@ class SubmittedInputTests(unittest.TestCase):
                     api.submit_prompt(
                         {
                             **self.event,
-                            "turn_id": "edited-replay",
+                            "turn_id": "confirmed-replay",
                             "model": "gpt-6.1-sol",
                         }
                     )
@@ -2022,60 +2111,111 @@ class SubmittedInputTests(unittest.TestCase):
             )
         )
 
-    def test_new_submission_fences_an_assessment_already_running_with_same_text(self):
+    def test_steering_while_assessment_runs_supersedes_stale_decision(self):
         api.submit_prompt(self.event)
-        first_generation = read_state(state_path("submitted-thread"))[
-            "pending_assessment"
-        ]["generation"]
+        path = state_path("submitted-thread")
+        first_generation = read_state(path)["pending_assessment"]["generation"]
 
         def receive_steering(request):
-            api.submit_prompt(self.event)
+            self.assertEqual(request["input"], self.content)
+            self.steering = [
+                {"type": "text", "text": self.event["prompt"], "text_elements": []},
+                {"type": "audio", "opaque": "steering-fixture"},
+            ]
+            self.assertEqual(api.submit_prompt(self.event), pending_context())
             return {"decision": "keep"}
 
         output = self.assess(decision=receive_steering)
         self.assertIn(
             "superseded", output["hookSpecificOutput"]["additionalContext"].casefold()
         )
-        pending = read_state(state_path("submitted-thread"))["pending_assessment"]
+        pending = read_state(path)["pending_assessment"]
         self.assertNotEqual(pending["generation"], first_generation)
         self.assertEqual(pending["status"], "waiting")
-        self.assertIsNotNone(
-            api.guard_tool(
-                {**self.event, "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+        tool = {**self.event, "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+        self.assertEqual(
+            api.guard_tool(tool)["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
+        observed = []
+        self.assess(
+            decision=lambda request: (
+                observed.append(request["input"]) or {"decision": "keep"}
             )
         )
-        self.assess()
-        self.assertIsNone(
-            api.guard_tool(
-                {**self.event, "tool_name": "Bash", "tool_input": {"command": "pwd"}}
-            )
+        self.assertEqual(observed, [self.content + self.steering])
+        self.assertEqual(
+            read_state(path)["assessment_generation"], pending["generation"]
         )
+        self.assertIsNone(api.guard_tool(tool))
+        self.assertEqual(self.received, [])
 
-    def test_steering_after_keep_or_unknown_assesses_all_current_attachments(self):
-        original = copy.deepcopy(self.content)
+    def test_steering_before_final_profile_read_still_fences_the_first_assessment(self):
+        api.submit_prompt(self.event)
+        path = state_path("submitted-thread")
+        first_generation = read_state(path)["pending_assessment"]["generation"]
+
+        def read_before_finish(method, params, timeout):
+            if method == "thread/read":
+                current = read_state(path)
+                self.assertEqual(current["phase"], "passed")
+                self.assertEqual(current["pending_assessment"]["status"], "running")
+                self.steering = [{"type": "text", "text": "Late addition"}]
+                self.assertEqual(
+                    api.submit_prompt({**self.event, "prompt": "Late addition"}),
+                    pending_context(),
+                )
+                self.reader.__enter__.return_value.call.side_effect = self.rpc
+            return self.rpc(method, params, timeout)
+
+        self.reader.__enter__.return_value.call.side_effect = read_before_finish
+        output = self.assess()
+        self.assertIn(
+            "superseded", output["hookSpecificOutput"]["additionalContext"].casefold()
+        )
+        self.assertNotEqual(
+            read_state(path)["pending_assessment"]["generation"], first_generation
+        )
+        observed = []
+        self.assess(
+            decision=lambda request: (
+                observed.append(request["input"]) or {"decision": "keep"}
+            )
+        )
+        self.assertEqual(observed, [self.content + self.steering])
+        self.assertEqual(self.received, [])
+
+    def test_steering_after_keep_or_unknown_uses_existing_admission(self):
         for first_decision in ("keep", "unknown"):
             with (
                 self.subTest(first_decision=first_decision),
                 tempfile.TemporaryDirectory() as home,
                 patch.dict(os.environ, {"CODEX_HOME": home}),
             ):
-                self.content = copy.deepcopy(original)
+                self.steering = []
+                assessor = MagicMock(return_value={"decision": first_decision})
                 api.submit_prompt(self.event)
-                self.assess(decision=lambda _: {"decision": first_decision})
-                self.content.extend(
-                    [
-                        {"type": "text", "text": "New annotation", "text_elements": []},
-                        {"type": "audio", "opaque": "native-fixture"},
-                    ]
-                )
-                api.submit_prompt({**self.event, "prompt": "New annotation"})
-                observed = []
-                self.assess(
-                    decision=lambda request: (
-                        observed.append(request["input"]) or {"decision": "keep"}
+                first = self.assess(decision=assessor)
+                path = state_path("submitted-thread")
+                before = path.read_bytes()
+                self.steering = [
+                    {"type": "text", "text": "New annotation", "text_elements": []},
+                    {"type": "audio", "opaque": "native-fixture"},
+                ]
+                self.reader.__enter__.return_value.call.reset_mock()
+                self.assertIsNone(
+                    api.submit_prompt(
+                        {**self.event, "prompt": "New annotation"},
+                        assessor=assessor,
                     )
                 )
-                self.assertEqual(observed, [self.content])
+                self.reader.__enter__.return_value.call.assert_not_called()
+                technical_result = self.technical_assessment_result(self.event)
+                if first_decision == "keep":
+                    self.assertEqual(technical_result, first)
+                else:
+                    self.assertIn(
+                        "suitability is unknown", technical_result["systemMessage"]
+                    )
                 self.assertIsNone(
                     api.guard_tool(
                         {
@@ -2085,22 +2225,68 @@ class SubmittedInputTests(unittest.TestCase):
                         }
                     )
                 )
+                with api.native_conversation(lambda _: self.reader)("/tmp") as native:
+                    accepted = native.accepted_input(
+                        "submitted-thread", self.event["turn_id"]
+                    )
+                self.assertEqual(accepted.content, self.content + self.steering)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(self.received, [])
+                self.assertEqual(assessor.call_count, 1)
+                audit = (
+                    path.parents[1] / "model-fit-hook-audit/submitted-thread.jsonl"
+                ).read_text()
+                self.assertEqual(audit.count('"outcome": "auto_deferred"'), 1)
+                self.assertEqual(audit.count('"outcome": "auto_assessed"'), 1)
+                self.assertEqual(audit.count('"outcome": "auto_steer"'), 1)
 
-    def test_lock_contention_does_not_admit_unassessed_steering_after_a_pass(self):
+    def test_admitted_steering_does_not_rearm_tool_guard_under_contention(self):
         api.submit_prompt(self.event)
         self.assess()
-        api.submit_prompt(self.event)
-        with locked_state("submitted-thread"):
-            output = api.guard_tool(
-                {**self.event, "tool_name": "Bash", "tool_input": {"command": "pwd"}}
-            )
-        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
-        self.assess()
+        self.steering = [{"type": "text", "text": "Additional input"}]
+        path = state_path("submitted-thread")
+        before = path.read_bytes()
         self.assertIsNone(
-            api.guard_tool(
-                {**self.event, "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+            api.submit_prompt({**self.event, "prompt": "Additional input"})
+        )
+        with locked_state("submitted-thread"):
+            self.assertIsNone(
+                api.guard_tool(
+                    {
+                        **self.event,
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "pwd"},
+                    }
+                )
+            )
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_new_native_turn_with_identical_text_assesses_its_own_input(self):
+        api.submit_prompt(self.event)
+        self.assess()
+        path = state_path("submitted-thread")
+        prior_generation = read_state(path)["assessment_generation"]
+        new_turn = {**self.event, "turn_id": "new-composer-turn"}
+        self.message_client = "new-composer-client"
+        self.consumed_content = [
+            self.content[0],
+            {"type": "image", "url": "new-turn-image", "detail": "original"},
+        ]
+        self.assertEqual(api.submit_prompt(new_turn), pending_context())
+        pending = path.read_bytes()
+        self.assertIsNone(api.submit_prompt(self.event))
+        self.assertEqual(path.read_bytes(), pending)
+        observed = []
+        self.assess(
+            decision=lambda request: (
+                observed.append(request["input"]) or {"decision": "keep"}
             )
         )
+        self.assertEqual(observed, [self.consumed_content])
+        saved = read_state(path)
+        self.assertEqual(saved["source_turn_id"], new_turn["turn_id"])
+        self.assertNotEqual(saved["assessment_generation"], prior_generation)
+        self.assertEqual(self.received, [])
 
     def test_capability_and_transport_failure_do_not_block_ordinary_work(self):
         for code, message, unavailable in [
