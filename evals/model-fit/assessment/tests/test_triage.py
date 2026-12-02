@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import vector_prime.infrastructure.adapters.codex.sources as SOURCES
 
@@ -21,6 +21,10 @@ from vector_prime.application.assessment.exceptions.source_unavailable import (
     SourceUnavailable,
 )
 from vector_prime.application.assessment.helpers.decision import empty_decision
+from vector_prime.application.assessment.helpers.failure import failure_fields
+from vector_prime.infrastructure.adapters.codex.transport.exceptions.rpc import (
+    AppServerRPCError,
+)
 from vector_prime.application.assessment.decision import validate
 from vector_prime.infrastructure.adapters.codex.catalog import NativeCatalog
 
@@ -330,6 +334,164 @@ class TriageContractTest(unittest.TestCase):
                     with self.assertRaises(expected) as caught:
                         ASSESSMENT_CLIENT.triage(request)
                     self.assertNotIn("private-sentinel", str(caught.exception))
+
+    def test_cli_failure_diagnostics_survive_the_subprocess_boundary(self) -> None:
+        active, _ = self.saved_output("mail-collection")
+        canary = "private-assessment-canary"
+        request = {"task": canary, "active_profile": active}
+        run_subprocess = subprocess.run
+
+        for failure, expected in (
+            (
+                "no-skill",
+                {
+                    "failure_stage": "skills_list",
+                    "failure_reason": "skill_unavailable",
+                    "failure_type": "RuntimeError",
+                },
+            ),
+            (
+                "rpc",
+                {
+                    "failure_stage": "thread_start",
+                    "failure_reason": "native_rpc_error",
+                    "failure_type": "AppServerRPCError",
+                    "rpc_method": "thread/start",
+                    "rpc_code": -32603,
+                },
+            ),
+            (
+                "failed-turn",
+                {
+                    "failure_stage": "turn_completion",
+                    "failure_reason": "turn_incomplete",
+                    "failure_type": "RuntimeError",
+                    "native_turn_status": "failed",
+                },
+            ),
+            (
+                "no-decision",
+                {
+                    "failure_stage": "evaluator_response",
+                    "failure_reason": "missing_decision",
+                    "failure_type": "RuntimeError",
+                },
+            ),
+        ):
+            app = MagicMock()
+            app.__enter__.return_value = app
+            app.skill_file = Path("/fixture/SKILL.md")
+            app.events = []
+            skill = {"name": "model-fit", "enabled": True, "path": str(app.skill_file)}
+            response = {"data": [{"skills": [skill]}]}
+            app.call.side_effect = {
+                "no-skill": [{"data": []}],
+                "rpc": [
+                    response,
+                    AppServerRPCError(
+                        canary, method="thread/start", code=-32603, thread_id=canary
+                    ),
+                ],
+                "failed-turn": [
+                    response,
+                    {"thread": {"id": canary}},
+                    {"turn": {"id": canary}},
+                ],
+                "no-decision": [
+                    response,
+                    {"thread": {"id": canary}},
+                    {"turn": {"id": canary}},
+                ],
+            }[failure]
+            app.wait_turn.return_value = (
+                "failed" if failure == "failed-turn" else "completed"
+            )
+
+            def run(args, **kwargs):
+                if args[0] == "git":
+                    return run_subprocess(args, **kwargs)
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with (
+                    patch("sys.argv", ["vp", *args[3:]]),
+                    patch("sys.stdin", io.StringIO(kwargs["input"])),
+                    patch.object(
+                        CLI, "assessment_sources", return_value=(canary, self.models)
+                    ),
+                    patch(
+                        "vector_prime.infrastructure.adapters.codex.assessment.AppServer",
+                        return_value=app,
+                    ),
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    code = CLI.main()
+                self.assertIn("--include-failure-diagnostics", args)
+                self.assertNotIn(canary, stdout.getvalue() + stderr.getvalue())
+                self.assertEqual(json.loads(stdout.getvalue())["decision"], "unknown")
+                return subprocess.CompletedProcess(
+                    args, code, stdout.getvalue(), stderr.getvalue()
+                )
+
+            with (
+                self.subTest(failure=failure),
+                patch.object(ASSESSMENT_CLIENT.subprocess, "run", side_effect=run),
+            ):
+                with self.assertRaises(RuntimeError) as caught:
+                    ASSESSMENT_CLIENT.triage(request)
+                self.assertEqual(
+                    failure_fields(caught.exception), {**expected, "child_exit_code": 1}
+                )
+                self.assertNotIn(canary, str(caught.exception))
+
+    def test_malformed_failure_diagnostics_preserve_legacy_fallback(self) -> None:
+        active, _ = self.saved_output("mail-collection")
+        request = {"task": "fixture", "active_profile": active}
+        result = json.dumps(empty_decision(active, "unknown", "fixture"))
+        prefix = ASSESSMENT_CLIENT.FAILURE_DIAGNOSTIC_PREFIX
+        diagnostic = {
+            "failure_stage": "turn_start",
+            "failure_reason": "native_rpc_error",
+            "failure_type": "AppServerRPCError",
+            "rpc_method": "turn/start",
+            "rpc_code": -32603,
+        }
+        valid_record = prefix + json.dumps(diagnostic)
+        for record in (
+            "",
+            prefix + "{malformed",
+            prefix + json.dumps({**diagnostic, "rpc_code": "-32603"}),
+            prefix + json.dumps({**diagnostic, "rpc_method": "privacy-canary"}),
+            prefix + json.dumps({**diagnostic, "context": "privacy-canary"}),
+            valid_record + "\n" + valid_record,
+        ):
+            for legacy in ("", "model-fit triage error: CalledProcessError\n"):
+                with (
+                    self.subTest(record=record, legacy=bool(legacy)),
+                    patch.object(
+                        ASSESSMENT_CLIENT.subprocess,
+                        "run",
+                        return_value=subprocess.CompletedProcess(
+                            [], 1, result, legacy + record
+                        ),
+                    ),
+                ):
+                    if not legacy:
+                        self.assertEqual(
+                            ASSESSMENT_CLIENT.triage(request)["decision"], "unknown"
+                        )
+                        continue
+                    with self.assertRaises(RuntimeError) as caught:
+                        ASSESSMENT_CLIENT.triage(request)
+                    self.assertEqual(
+                        failure_fields(caught.exception),
+                        {
+                            "failure_stage": "child_response",
+                            "failure_reason": "legacy_diagnostic",
+                            "failure_type": "CalledProcessError",
+                            "child_exit_code": 1,
+                        },
+                    )
 
     def test_malformed_request_emits_no_decision(self) -> None:
         active, _ = self.saved_output("mail-collection")

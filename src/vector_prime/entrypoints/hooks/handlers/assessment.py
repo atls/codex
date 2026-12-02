@@ -65,8 +65,8 @@ def assess_current(
                 {
                     "hook_event": "assessment",
                     "reason_code": "assessment_failed",
-                    **failure_location(error),
                 },
+                error=error,
             )
         print(json.dumps({"status": "failed", "error": type(error).__name__}))
         return 1

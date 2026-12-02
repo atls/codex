@@ -15,6 +15,7 @@ import argparse
 import json
 import subprocess
 import sys
+from typing import cast, get_args
 
 from vector_prime.application.assessment.lifecycle import assess as assess_profile
 from vector_prime.infrastructure.adapters.codex.sources import assessment_sources
@@ -25,6 +26,22 @@ from vector_prime.application.assessment.exceptions.source_unavailable import (
 )
 from vector_prime.application.assessment.helpers.decision import empty_decision
 from vector_prime.application.assessment.request import validated_request
+from vector_prime.application.assessment.helpers.failure import (
+    safe_failure_type,
+    set_failure_reason,
+    set_failure_stage,
+)
+from vector_prime.application.assessment.types.failure import (
+    FAILURE_DIAGNOSTIC_PREFIX,
+    FailureDiagnostic,
+    FailureReason,
+    FailureStage,
+    NativeAssessmentMethod,
+    NativeAssessmentStatus,
+)
+from vector_prime.infrastructure.adapters.codex.transport.exceptions.rpc import (
+    AppServerRPCError,
+)
 from pydantic import TypeAdapter
 from vector_prime.application.assessment.types.provenance import (
     AssessedDecision,
@@ -68,6 +85,42 @@ def assess(
     )
 
 
+def print_failure(
+    error: Exception,
+    diagnostics: dict[str, JsonValue] | None,
+    *,
+    include_details: bool,
+    invalid_input: bool = False,
+) -> None:
+    prefix = (
+        "model-fit triage input error" if invalid_input else "model-fit triage error"
+    )
+    print(f"{prefix}: {type(error).__name__}", file=sys.stderr)
+    if not include_details or diagnostics is None:
+        return
+    stage = diagnostics.get("failure_stage", "assessment")
+    reason = diagnostics.get("failure_reason", "exception")
+    diagnostic: FailureDiagnostic = {
+        "failure_stage": cast(FailureStage, stage),
+        "failure_reason": cast(FailureReason, reason),
+        "failure_type": safe_failure_type(type(error).__name__),
+    }
+    if isinstance(error, SourceUnavailable):
+        diagnostic["failure_reason"] = "source_unavailable"
+    elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        diagnostic["failure_reason"] = "timeout"
+    elif isinstance(error, AppServerRPCError):
+        diagnostic["failure_reason"] = "native_rpc_error"
+        if error.method in get_args(NativeAssessmentMethod):
+            diagnostic["rpc_method"] = cast(NativeAssessmentMethod, error.method)
+        if type(error.code) is int:
+            diagnostic["rpc_code"] = error.code
+    status = diagnostics.get("native_turn_status")
+    if status in get_args(NativeAssessmentStatus):
+        diagnostic["native_turn_status"] = cast(NativeAssessmentStatus, status)
+    print(FAILURE_DIAGNOSTIC_PREFIX + json.dumps(diagnostic), file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -84,22 +137,30 @@ def main() -> int:
     )
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--include-provenance", action="store_true")
+    parser.add_argument(
+        "--include-failure-diagnostics", action="store_true", help=argparse.SUPPRESS
+    )
     args = parser.parse_args()
-    diagnostics: dict[str, JsonValue] | None = {} if args.include_provenance else None
+    diagnostics: dict[str, JsonValue] | None = (
+        {} if args.include_provenance or args.include_failure_diagnostics else None
+    )
+    set_failure_stage(diagnostics, "input")
     try:
         request = json.load(sys.stdin)
         _, active, _, _ = validated_request(request)
     except (ValueError, TypeError) as error:
-        print(f"model-fit triage input error: {type(error).__name__}", file=sys.stderr)
+        set_failure_reason(diagnostics, "invalid_input")
+        print_failure(
+            error,
+            diagnostics,
+            include_details=args.include_failure_diagnostics,
+            invalid_input=True,
+        )
         return 2
+    set_failure_stage(diagnostics, "assessment")
     try:
         result = assess(
             request, args.model, args.effort, args.timeout, diagnostics=diagnostics
-        )
-    except SourceUnavailable as error:
-        print(f"model-fit triage error: {type(error).__name__}", file=sys.stderr)
-        result = empty_decision(
-            active, "unknown", "A required assessment source is unavailable"
         )
     except (
         OSError,
@@ -108,13 +169,23 @@ def main() -> int:
         TimeoutError,
         subprocess.SubprocessError,
         KeyError,
+        TypeError,
     ) as error:
-        print(f"model-fit triage error: {type(error).__name__}", file=sys.stderr)
-        result = empty_decision(
-            active, "unknown", "Triage did not return a validated decision"
+        print_failure(
+            error, diagnostics, include_details=args.include_failure_diagnostics
         )
+        message = (
+            "A required assessment source is unavailable"
+            if isinstance(error, SourceUnavailable)
+            else "Triage did not return a validated decision"
+        )
+        result = empty_decision(active, "unknown", message)
     output: AssessmentDecision | AssessedDecision = result
-    if diagnostics is not None and "decision_origin" in diagnostics:
+    if (
+        args.include_provenance
+        and diagnostics is not None
+        and "decision_origin" in diagnostics
+    ):
         provenance = {
             key: diagnostics[key]
             for key in ("decision_origin", "work_relation")

@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+
+from vector_prime.application.assessment.helpers.failure import set_failure_reason
 from vector_prime.application.submission.decoding import (
     checked_object,
     checked_content,
@@ -53,10 +55,13 @@ def assessment_response(
                     )
                 )
             ):
+                set_failure_reason(diagnostics, "unexpected_tool")
                 raise RuntimeError("Preflight attempted a task tool")
     if not messages:
+        set_failure_reason(diagnostics, "missing_decision")
         raise RuntimeError("Preflight returned no decision")
     if not skill_item_seen:
+        set_failure_reason(diagnostics, "missing_skill_input")
         raise RuntimeError("Preflight skill input was not observed")
     if diagnostics is not None:
         diagnostics["agent_messages"] = len(messages)

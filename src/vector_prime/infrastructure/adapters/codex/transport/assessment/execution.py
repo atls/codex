@@ -1,3 +1,8 @@
+from vector_prime.application.assessment.helpers.failure import (
+    set_failure_reason,
+    set_failure_stage,
+    set_failure_status,
+)
 from vector_prime.infrastructure.adapters.codex.transport.assessment.types.runtime import (
     AssessmentRuntimeFactory,
 )
@@ -41,12 +46,14 @@ def execute_assessment(
     if active_profile["speed"] is None:
         for field in ("active_speed", "recommended_speed"):
             properties[field] = {"type": "null"}
+    set_failure_stage(diagnostics, "evaluator_launch")
     with assessment_workspace() as scratch:
         runtime_options = (
             {"skill_dir": skill_directory} if skill_directory is not None else {}
         )
         with runtime_factory(scratch, codex_path=codex_path, **runtime_options) as app:
             try:
+                set_failure_stage(diagnostics, "skills_list")
                 listed = app.call(
                     "skills/list", {"cwds": [str(scratch)], "forceReload": True}, 15
                 )
@@ -66,9 +73,11 @@ def execute_assessment(
                         for skill in available
                     )
                 ):
+                    set_failure_reason(diagnostics, "skill_unavailable")
                     raise RuntimeError(
                         "Model Fit is absent from app-server skills/list"
                     )
+                set_failure_stage(diagnostics, "thread_start")
                 thread = checked_object(
                     app.call(
                         "thread/start",
@@ -83,6 +92,7 @@ def execute_assessment(
                         15,
                     )["thread"]
                 )
+                set_failure_stage(diagnostics, "turn_start")
                 response = app.call(
                     "turn/start",
                     {
@@ -102,6 +112,7 @@ def execute_assessment(
                     },
                     15,
                 )
+                set_failure_stage(diagnostics, "turn_completion")
                 status = app.wait_turn(
                     native_text(thread["id"]),
                     native_text(checked_object(response["turn"])["id"]),
@@ -120,6 +131,9 @@ def execute_assessment(
                         None,
                     )
     if status != "completed":
+        set_failure_reason(diagnostics, "turn_incomplete")
+        set_failure_status(diagnostics, status)
         raise RuntimeError(f"Preflight turn ended with {status}")
+    set_failure_stage(diagnostics, "evaluator_response")
     output = assessment_response(events, app.skill_file, diagnostics)
     return output
