@@ -9,6 +9,19 @@ from vector_prime.application.switch.admission.types.tools import TransferTools
 from vector_prime.application.switch.admission.types.input import ToolAdmissionInput
 
 
+def is_admitted_submission(state: ProcessSnapshot | None, turn_id: str) -> bool:
+    if state is None:
+        return False
+    if failed_assessment_allows_ordinary_work(state, turn_id):
+        return True
+    pending = state.get("pending_assessment")
+    if pending is not None and pending.turn_id in (None, turn_id):
+        return False
+    if state["phase"] == "passed":
+        return state["source_turn_id"] == turn_id
+    return state["phase"] == "queued" and is_bound_replay(state, turn_id)
+
+
 def can_continue_admitted_tool(
     event: ToolAdmissionInput,
     state: ProcessSnapshot | None,
@@ -38,17 +51,24 @@ def can_continue_failed_assessment(
     *,
     actions: TransferTools,
 ) -> bool:
-    if state is None or not event.turn_id:
+    return (
+        failed_assessment_allows_ordinary_work(state, event.turn_id)
+        and not actions.matches_transfer(event)
+        and not actions.matches_assessment(event)
+    )
+
+
+def failed_assessment_allows_ordinary_work(
+    state: ProcessSnapshot | None, turn_id: str | None
+) -> bool:
+    if state is None or not turn_id:
         return False
     if state["phase"] not in {"submitted", "passed", "ready"}:
         return False
     pending = state.get("pending_assessment")
-    if pending is None or pending.turn_id != event.turn_id:
-        return False
-    if not isinstance(pending.progress, Failed):
-        return False
-    if pending.failure_reason != "assessment_failed":
-        return False
-    if actions.matches_transfer(event) or actions.matches_assessment(event):
-        return False
-    return True
+    return (
+        pending is not None
+        and pending.turn_id == turn_id
+        and isinstance(pending.progress, Failed)
+        and pending.failure_reason == "assessment_failed"
+    )

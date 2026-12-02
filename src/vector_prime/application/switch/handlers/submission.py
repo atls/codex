@@ -3,6 +3,9 @@ from __future__ import annotations
 from vector_prime.application.switch.helpers.transfer import transfer_instruction
 from vector_prime.application.handoff import lifecycle as handoff_lifecycle
 from vector_prime.application.switch import lifecycle as switch_lifecycle
+from vector_prime.application.switch.admission.guards.continuation import (
+    is_admitted_submission,
+)
 
 
 from vector_prime.application.switch.handlers.processing import evaluate
@@ -76,6 +79,9 @@ def accept(
             return BlockedTurn(
                 "Model Fit: the service handoff is not prepared, or new input is still awaiting assessment."
             )
+        if is_admitted_submission(state, event.turn_id):
+            audit(event.thread_id, event.turn_id, "auto_steer")
+            return None
         immediate = state is not None and (
             state["phase"] == "attempting"
             or (

@@ -6,6 +6,8 @@ Install Vector Prime from this repository's Git marketplace with `codex plugin a
 
 This package also exposes the standalone assessment command documented in the repository README. Both paths use the same assessor. The automatic path additionally owns submission state and native queue/replay checks, preserves an explicit user profile and passes original native input without rebuilding attachments.
 
+After a turn is admitted, Codex delivers additional user input to that same native turn on its current profile. Vector Prime leaves that turn admitted without another assessment or profile handoff. If the first assessment is still pending, its existing generation check prevents an older result from replacing the latest accepted input. A distinct native turn goes through normal admission.
+
 Unknown assessment preserves the current profile and does not prove its suitability. Final-answer checking is a bounded text relevance check and cannot undo earlier side effects. Ephemeral thread input may be unavailable through the supported native API.
 
 Public Directory review does not include this hook-bearing distribution. Installation and updates are explicit user operations; the CLI-only distribution does not install this one.
