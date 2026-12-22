@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
+    paths-ignore:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/skill-updates.yml'
 
 permissions:
   contents: read
@@ -17,10 +20,11 @@ jobs:
     name: Vector Prime
     if: github.ref == 'refs/heads/master'
     uses: atls/shared/.github/workflows/publish-semantic.yaml@master
+    permissions:
+      contents: read
+      id-token: write
     with:
       mode: github
-      clientId: ${{ vars.ATLANTIS_SUPER_BOT_CLIENT_ID }}
+      jetfire: true
       node-version-file: evals/model-fit/package.json
       python-version: '3.13'
-    secrets:
-      appPrivateKey: ${{ secrets.ATLANTIS_SUPER_BOT_PRIVATE_KEY }}
