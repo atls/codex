@@ -6,20 +6,28 @@ on:
 
 permissions:
   contents: read
-  packages: read
 
 concurrency:
   group: model-fit-package
   cancel-in-progress: false
 
 jobs:
-  update:
-    if: startsWith(github.event.client_payload.tag, '@atls/skill-model-fit@') && github.actor == 'atlantis-courier[bot]'
+  prepare:
+    if: &trusted-update >-
+      github.ref == 'refs/heads/master' &&
+      github.event_name == 'repository_dispatch' &&
+      github.workflow_ref == 'atls/codex/.github/workflows/skill-updates.yml@refs/heads/master' &&
+      github.event.client_payload.version != '' &&
+      github.event.client_payload.tag == format('@atls/skill-model-fit@{0}', github.event.client_payload.version) &&
+      github.actor_id == '370897309'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: master
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@v7
@@ -41,19 +49,45 @@ jobs:
       - name: Copy the policy into the plugin
         run: cp .github/packaging/skills/node_modules/@atls/skill-model-fit/references/assessment-policy.md skills/model-fit/references/assessment-policy.md
 
-      - uses: actions/create-github-app-token@v3.2.0
-        id: app-token
+      - uses: actions/upload-artifact@v7
         with:
-          client-id: ${{ vars.ATLANTIS_SUPER_BOT_CLIENT_ID }}
-          private-key: ${{ secrets.ATLANTIS_SUPER_BOT_PRIVATE_KEY }}
-          repositories: codex
-          permission-contents: write
-          permission-pull-requests: write
+          name: skill-update
+          path: |
+            .github/packaging/skills/yarn.lock
+            skills/model-fit/references/assessment-policy.md
+          if-no-files-found: error
+          include-hidden-files: true
+
+  update:
+    needs: prepare
+    if: *trusted-update
+    runs-on:
+      group: atls-publish
+      labels: atls-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: skill-update
+
+      - name: Read Jetfire token
+        uses: atls/shared/.github/actions/jetfire-token@master
+        id: jetfire
+        with:
+          role: atls-jetfire-update-codex
+          profile: update-codex
 
       - uses: peter-evans/create-pull-request@v8
         id: pull-request
         with:
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.jetfire.outputs.token }}
           branch: automation/model-fit-package
           base: master
           add-paths: |
@@ -68,6 +102,6 @@ jobs:
       - uses: peter-evans/enable-pull-request-automerge@v3
         if: steps.pull-request.outputs.pull-request-number != ''
         with:
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.jetfire.outputs.token }}
           pull-request-number: ${{ steps.pull-request.outputs.pull-request-number }}
           merge-method: squash
